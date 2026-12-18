@@ -1,0 +1,97 @@
+diff --git a/guest/bundle/Makefile b/guest/bundle/Makefile
+index f8d294c..a9297be 100644
+--- a/guest/bundle/Makefile
++++ b/guest/bundle/Makefile
+@@ -804,3 +804,33 @@ clean:
+ 	refused-probe \
+ 	shtex-probe icb-probe encode-probe reflection-check pipeline-reflection-check peer-test peer-test-build clean
+ 
++
++# Optional x86-64 research build. The normal bundle, tests and package targets
++# never consume these objects. No install target. Use a separate build folder.
++ifeq ($(ARCH),x86_64)
++CONF_DIR = tools/conference
++CONF_OBJ = $(BUILD)/obj/$(ARCH)/conference
++CONF_PROVIDER = $(CONF_OBJ)/Conference.o
++CONF_DEVICE = $(CONF_OBJ)/RgfxMetalDevice.o
++CONF_SHELL = $(filter-out $(BUILD)/obj/$(ARCH)/shell/RgfxMetalDevice.o,$(SHELL_OBJ_ARCH))
++CONF_BIN = $(BUILD)/reims-conference-lab.bundle
++CONF_HEADERS = $(wildcard $(CONF_DIR)/*.hpp) $(wildcard $(CONF_DIR)/*.h)
++CONF_FW = -framework CoreMedia -framework CoreVideo -framework VideoToolbox
++.PHONY: conference-lab
++conference-lab: $(CONF_BIN)
++
++$(CONF_PROVIDER): $(CONF_DIR)/Conference.mm $(CONF_HEADERS) $(HEADERS) $(WIRE_H) Makefile
++	@mkdir -p $(@D)
++	$(CXX) -arch $(ARCH) $(CXXFLAGS) -mmacosx-version-min=15.0 -fblocks -c $< -o $@
++
++$(CONF_DEVICE): src/RgfxMetalDevice.mm $(CONF_HEADERS) $(HEADERS) $(WIRE_H) Makefile
++	@mkdir -p $(@D)
++	$(CXX) -arch $(ARCH) $(CXXFLAGS) $(OBJCXXFLAGS) $(SDK_COMPAT) $(PROTOCOL_QUIET) \
++		-DRGFX_CONFERENCE_LAB=1 -fblocks -c $< -o $@
++
++$(CONF_BIN): $(CORE_OBJ_ARCH) $(CONF_SHELL) $(VIDEO_OBJ_ARCH) $(CONF_DEVICE) $(CONF_PROVIDER) Makefile
++	@mkdir -p $(@D)
++	$(CXX) -arch $(ARCH) $(CXXFLAGS) $(OBJCXXFLAGS) -mmacosx-version-min=15.0 \
++		-bundle -undefined dynamic_lookup $(FRAMEWORKS) $(PRIVFW) $(CONF_FW) \
++		$(CORE_OBJ_ARCH) $(CONF_SHELL) $(VIDEO_OBJ_ARCH) $(CONF_DEVICE) $(CONF_PROVIDER) -o $@
++endif
+diff --git a/guest/bundle/src/RgfxMetalDevice.mm b/guest/bundle/src/RgfxMetalDevice.mm
+index 7e9cb6e..8aa8683 100644
+--- a/guest/bundle/src/RgfxMetalDevice.mm
++++ b/guest/bundle/src/RgfxMetalDevice.mm
+@@ -11,6 +11,9 @@
+ #import "RgfxMetalDevice.h"
+ #include "RgfxLog.hpp"
+ #include "RgfxLogOnce.hpp"
++#if defined(RGFX_CONFERENCE_LAB) && RGFX_CONFERENCE_LAB
++#include "../tools/conference/Activation.hpp"
++#endif
+ 
+ #import "RgfxBinaryArchive.h"
+ #import "RgfxBuffer.h"
+@@ -1454,6 +1457,9 @@ RGFX_LOG_UNRECOGNIZED
+ 	// where it takes nothing from a full pool, and asked of the host (RgfxCopyReserve).
+ 	_copyReserve = std::make_unique<RgfxCopyReserve>(_region, _serializer, self, _slabs.get(),
+ 	                                                 _poolSource.get());
++#if defined(RGFX_CONFERENCE_LAB) && RGFX_CONFERENCE_LAB
++	rgfxQueueConferenceTrial();
++#endif
+ 	return self;
+ }
+ 
+diff --git a/guest/bundle/tools/conference/Activation.hpp b/guest/bundle/tools/conference/Activation.hpp
+new file mode 100644
+index 0000000..b1b4c48
+--- /dev/null
++++ b/guest/bundle/tools/conference/Activation.hpp
+@@ -0,0 +1,29 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
++// Linked only in the opt-in conference-lab bundle. No global preference,
++// automatic activation, process name matching, or inter-process registration.
++#pragma once
++
++#include "Conference.h"
++#include "RgfxLog.hpp"
++#include <dispatch/dispatch.h>
++#include <cstdlib>
++#include <cstring>
++
++static inline void rgfxQueueConferenceTrial()
++{
++    const char *enabled = std::getenv("RGFX_CONFERENCE_TRIAL");
++    if (!enabled || std::strcmp(enabled, "1") != 0)
++        return;
++
++    // The provider checks caps by asking for the process's default Metal
++    // device. Never wait for this work during Metal device initialization.
++    static dispatch_once_t once;
++    dispatch_once(&once, ^{
++        dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
++            @autoreleasepool {
++                OSStatus status = registerConferenceEncoder();
++                os_log(rgfxLog(), "RGFX: conference trial registration result %{public}d", (int)status);
++            }
++        });
++    });
++}

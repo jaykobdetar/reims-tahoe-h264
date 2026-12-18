@@ -1,0 +1,1752 @@
+diff --git a/guest/bundle/tools/conference/AnnexB.hpp b/guest/bundle/tools/conference/AnnexB.hpp
+new file mode 100644
+index 0000000..8f1069d
+--- /dev/null
++++ b/guest/bundle/tools/conference/AnnexB.hpp
+@@ -0,0 +1,92 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
++// H.264 access units written by the Reims host. The views last until the
++// corresponding Reims token is released. One SPS and PPS per IDR is sufficient
++// for this low-delay NVENC path. Reject unexpected layouts.
++#pragma once
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++
++namespace conference
++{
++struct Nal {
++    const uint8_t *data = nullptr;
++    size_t length = 0;
++};
++struct Picture {
++    Nal sps, pps, payload[64];
++    size_t count = 0, size = 0;
++    bool idr = false, slice = false;
++
++    bool append(const uint8_t *p, size_t n)
++    {
++        if (!p || !n || n > 16 * 1024 * 1024 || (p[0] & 0x80))
++            return false;
++        unsigned type = p[0] & 31;
++        if (type == 7 || type == 8) {
++            Nal &set = type == 7 ? sps : pps;
++            if (set.data || n < 2 || n > 65535 || slice)
++                return false;
++            set = {p, n};
++            return true;
++        }
++        if (type == 9) // access unit delimiter
++            return true;
++        if (type == 1 || type == 5) {
++            if (slice && idr != (type == 5))
++                return false;
++            idr = type == 5;
++            slice = true;
++        } else if (type != 6 && type != 12) {
++            return false;
++        }
++        if (count >= sizeof(payload) / sizeof(payload[0]) || size > 16 * 1024 * 1024 - 4 ||
++            n > 16 * 1024 * 1024 - size - 4)
++            return false;
++        size += n + 4;
++        payload[count++] = {p, n};
++        return true;
++    }
++
++    // A start code has at least two zero bytes followed by one. Do not
++    // include the zero byte of a four-byte start code in the previous NAL.
++    bool read(const uint8_t *p, size_t n)
++    {
++        *this = {};
++        if (!p || n < 4 || n > 16 * 1024 * 1024)
++            return false;
++        size_t zeros = 0, begin = 0;
++        for (size_t i = 0; i < n; ++i) {
++            if (p[i] == 0) {
++                ++zeros;
++                continue;
++            }
++            if (p[i] == 1 && zeros >= 2) {
++                if (begin && !append(p + begin, i - zeros - begin))
++                    return false;
++                begin = i + 1;
++            } else if (!begin) {
++                return false;
++            }
++            zeros = 0;
++        }
++        return begin && append(p + begin, n - begin - zeros) && slice &&
++               (sps.data != nullptr) == (pps.data != nullptr) && (!idr || sps.data);
++    }
++
++    // The destination is a fresh CoreMedia block, never a host-owned buffer.
++    bool write(uint8_t *p, size_t capacity) const
++    {
++        if (!p || !slice || capacity < size)
++            return false;
++        for (size_t i = 0; i < count; ++i) {
++            const size_t n = payload[i].length;
++            for (unsigned j = 0; j < 4; ++j)
++                *p++ = uint8_t(n >> (24 - 8 * j));
++            std::memcpy(p, payload[i].data, n);
++            p += n;
++        }
++        return true;
++    }
++};
++} // namespace conference
+diff --git a/guest/bundle/tools/conference/CMBaseObjectSPI.h b/guest/bundle/tools/conference/CMBaseObjectSPI.h
+new file mode 100644
+index 0000000..c58c8bc
+--- /dev/null
++++ b/guest/bundle/tools/conference/CMBaseObjectSPI.h
+@@ -0,0 +1,119 @@
++/*
++ * Copyright (C) 2020 Apple Inc. All rights reserved.
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY APPLE INC. AND ITS CONTRIBUTORS ``AS IS''
++ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
++ * THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
++ * PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL APPLE INC. OR ITS CONTRIBUTORS
++ * BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
++ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
++ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
++ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
++ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
++ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF
++ * THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++#pragma once
++// The private-header availability check tests the exact include below.
++// Source https://github.com/WebKit/WebKit/blob/3bfbc200370710495ffa440abdd31b943c83ad7a/Source/ThirdParty/libwebrtc/Source/webrtc/webkit_sdk/WebKit/CMBaseObjectSPI.h
++
++#if defined __has_include && __has_include(<CoreMedia/CMBaseObject.h>)
++#include <CoreMedia/CMBaseObject.h>
++#else
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++enum {
++    kCMBaseObject_ClassVersion_1 = 1,
++    kCMBaseObject_ClassVersion_2 = 2,
++    kCMBaseObject_ClassVersion_3 = 3
++};
++
++enum {
++    kCMBaseObject_ProtocolVersion_1 = 1
++};
++
++enum {
++    kCMBaseObjectError_ValueNotAvailable = -12783,
++};
++
++typedef struct OpaqueCMBaseObject *CMBaseObjectRef;
++typedef struct OpaqueCMBaseClass *CMBaseClassID;
++typedef struct OpaqueCMBaseProtocol *CMBaseProtocolID;
++
++typedef OSStatus (*CMBaseObjectCopyPropertyFunction)(CMBaseObjectRef, CFStringRef propertyKey, CFAllocatorRef, void *propertyValueOut);
++typedef OSStatus (*CMBaseObjectSetPropertyFunction)(CMBaseObjectRef object, CFStringRef propertyKey, CFTypeRef  propertyValue);
++
++#pragma pack(push)
++#pragma pack()
++typedef struct {
++    CMBaseClassVersion version;
++    CFStringRef (*copyProtocolDebugDescription)(CMBaseObjectRef);
++} CMBaseProtocol;
++#pragma pack(pop)
++
++#pragma pack(push)
++#pragma pack()
++struct CMBaseProtocolVTable {
++    const struct OpaqueCMBaseProtocolVTableReserved *reserved;
++    const CMBaseProtocol *baseProtocol;
++};
++#pragma pack(pop)
++
++typedef struct CMBaseProtocolTableEntry {
++    CMBaseProtocolID (*getProtocolID)(void);
++    CMBaseProtocolVTable *protocolVTable;
++} CMBaseProtocolTableEntry;
++
++struct CMBaseProtocolTable {
++    uint32_t version;
++    uint32_t numSupportedProtocols;
++    CMBaseProtocolTableEntry * supportedProtocols;
++};
++
++#pragma pack(push, 4)
++typedef struct {
++   CMBaseClassVersion version;
++   size_t derivedStorageSize;
++
++   Boolean (*equal)(CMBaseObjectRef, CMBaseObjectRef);
++   OSStatus (*invalidate)(CMBaseObjectRef);
++   void (*finalize)(CMBaseObjectRef);
++   CFStringRef (*copyDebugDescription)(CMBaseObjectRef);
++
++   CMBaseObjectCopyPropertyFunction copyProperty;
++   CMBaseObjectSetPropertyFunction setProperty;
++   OSStatus (*notificationBarrier)(CMBaseObjectRef);
++   const CMBaseProtocolTable *protocolTable;
++} CMBaseClass;
++#pragma pack(pop)
++
++#pragma pack(push)
++#pragma pack()
++typedef struct {
++    const struct OpaqueCMBaseVTableReserved *reserved;
++    const CMBaseClass *baseClass;
++} CMBaseVTable;
++#pragma pack(pop)
++
++CM_EXPORT OSStatus CMDerivedObjectCreate(CFAllocatorRef, const CMBaseVTable*, CMBaseClassID, CMBaseObjectRef*);
++CM_EXPORT void* CMBaseObjectGetDerivedStorage(CMBaseObjectRef);
++CM_EXPORT const CMBaseVTable* CMBaseObjectGetVTable(CMBaseObjectRef);
++
++#ifdef __cplusplus
++} // extern "C"
++#endif
++
++#endif // __has_include && __has_include(<CoreMedia/CMBaseObject.h>)
+diff --git a/guest/bundle/tools/conference/Conference.h b/guest/bundle/tools/conference/Conference.h
+new file mode 100644
+index 0000000..47bef03
+--- /dev/null
++++ b/guest/bundle/tools/conference/Conference.h
+@@ -0,0 +1,15 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
++#pragma once
++#include <CoreFoundation/CoreFoundation.h>
++#include <CoreMedia/CMBase.h>
++
++#define REIMS_CONFERENCE_ID CFSTR("org.localtest.reims.conference.h264")
++#ifdef __cplusplus
++extern "C" {
++#endif
++// For a standalone test process. Call once after initializing the Metal
++// device, before creating the first low-latency compression session.
++OSStatus registerConferenceEncoder(void);
++#ifdef __cplusplus
++}
++#endif
+diff --git a/guest/bundle/tools/conference/Conference.mm b/guest/bundle/tools/conference/Conference.mm
+new file mode 100644
+index 0000000..1bcce7a
+--- /dev/null
++++ b/guest/bundle/tools/conference/Conference.mm
+@@ -0,0 +1,592 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
++// Experimental, explicit opt-in for a standalone x86-64 Tahoe process.
++// Apple's conference encoder controller supplies frame QPs. The provider
++// sends each one to Reims, with no second encoder or rate controller.
++#include "Conference.h"
++#include "AnnexB.hpp"
++#include "ReimsChannel.hpp"
++#include <CoreMedia/CMBlockBuffer.h>
++#include <CoreMedia/CMFormatDescription.h>
++#include <CoreMedia/CMSampleBuffer.h>
++#include <CoreVideo/CVPixelBufferIOSurface.h>
++#include <VideoToolbox/VTCompressionSession.h>
++#include <VideoToolbox/VTCompressionProperties.h>
++#include <VideoToolbox/VTVideoEncoderList.h>
++#include "CMBaseObjectSPI.h"
++#include <dlfcn.h>
++#include <mutex>
++#include <new>
++#include <cstdio>
++#include <cstdlib>
++
++#ifdef CONFERENCE_STANDALONE
++#define TEST_LINE(...) std::printf(__VA_ARGS__)
++#else
++#define TEST_LINE(...) ((void)0)
++#endif
++
++namespace
++{
++using namespace conference;
++using Encoder = CMBaseObjectRef;
++using Factory = OSStatus (*)(FourCharCode, CFAllocatorRef, Encoder *);
++constexpr OSStatus missing = -12908, invalid = -12902, closed = -12903;
++constexpr OSStatus unsupported = -12900, busy = -12915, failure = -12912;
++constexpr uint32_t codec = RGFX_VIDEO_CODEC_H264;
++constexpr size_t maxPacket = 4 * 1024 * 1024;
++
++// Private SPI. See the pinned WebKit header and encoder ABI references
++// in the notes. Missing symbols make registration decline cleanly.
++#pragma pack(push, 4)
++struct EncoderMethods {
++    uint32_t version;
++    OSStatus (*start)(Encoder, void *, CMVideoDimensions);
++    OSStatus (*encode)(Encoder, void *, CVImageBufferRef, CMTime, CMTime, CFDictionaryRef,
++                       VTEncodeInfoFlags *);
++    OSStatus (*complete)(Encoder, CMTime);
++    OSStatus (*properties)(Encoder, CFDictionaryRef *);
++    void *unused[8];
++};
++#pragma pack(pop)
++struct VTable {
++    CMBaseVTable base;
++    const EncoderMethods *encoder;
++};
++static_assert(sizeof(void *) == 8 && offsetof(CMBaseClass, invalidate) == 20);
++static_assert(offsetof(EncoderMethods, start) == 4 && offsetof(VTable, encoder) == 16);
++
++template <class T> T symbol(const char *name)
++{
++    return reinterpret_cast<T>(dlsym(RTLD_DEFAULT, name));
++}
++
++CFStringRef constant(const char *name)
++{
++    const auto p = symbol<CFStringRef const *>(name);
++    return p ? *p : nullptr;
++}
++
++struct API {
++    OSStatus (*publish)(FourCharCode, CFDictionaryRef, Factory) = nullptr;
++    CMBaseClassID (*classID)() = nullptr;
++    decltype(&CMDerivedObjectCreate) make = nullptr;
++    decltype(&CMBaseObjectGetDerivedStorage) storage = nullptr;
++    OSStatus (*emit)(void *, void *, OSStatus, VTEncodeInfoFlags, CMSampleBufferRef) = nullptr;
++    OSStatus (*buffers)(void *, CFDictionaryRef) = nullptr;
++    OSStatus (*format)(CFAllocatorRef, size_t, const uint8_t *const *, const size_t *, int,
++                       CMVideoFormatDescriptionRef *) = nullptr;
++
++    bool bind()
++    {
++        publish = symbol<decltype(publish)>("VTRegisterVideoEncoderWithInfo");
++        classID = symbol<decltype(classID)>("VTVideoEncoderGetClassID");
++        make = symbol<decltype(make)>("CMDerivedObjectCreate");
++        storage = symbol<decltype(storage)>("CMBaseObjectGetDerivedStorage");
++        emit = symbol<decltype(emit)>("VTEncoderSessionEmitEncodedFrame");
++        buffers = symbol<decltype(buffers)>("VTEncoderSessionSetPixelBufferAttributes");
++        format = symbol<decltype(format)>("CMVideoFormatDescriptionCreateFromH264ParameterSets");
++        return publish && classID && make && storage && emit && buffers && format;
++    }
++};
++Channel channel;
++API vt;
++CFDictionaryRef descriptions = nullptr; // immutable for the life of registration
++
++CFMutableDictionaryRef dictionary()
++{
++    return CFDictionaryCreateMutable(nullptr, 0, &kCFTypeDictionaryKeyCallBacks,
++                                     &kCFTypeDictionaryValueCallBacks);
++}
++CFNumberRef number(int value)
++{
++    return CFNumberCreate(nullptr, kCFNumberIntType, &value);
++}
++bool integer(CFTypeRef value, int &n)
++{
++    return value && CFGetTypeID(value) == CFNumberGetTypeID() &&
++           CFNumberGetValue((CFNumberRef)value, kCFNumberIntType, &n);
++}
++void drop(CFTypeRef value)
++{
++    if (value)
++        CFRelease(value);
++}
++
++struct Stream {
++    std::mutex lock;
++    bool invalidated = false;
++    int usage = -1;
++    void *owner = nullptr;
++    rgfx::video::Session *backend = nullptr;
++    CMVideoFormatDescriptionRef format = nullptr;
++    RgfxVideoEncodeSettings config{};
++    uint64_t index = 0;
++    int maxDelay = 1;
++    CFStringRef profile = nullptr;
++
++    void shutdown()
++    {
++        invalidated = true;
++        owner = nullptr;
++        if (backend)
++            channel.close(backend);
++        backend = nullptr;
++        drop(format);
++        format = nullptr;
++        drop(profile);
++        profile = nullptr;
++    }
++    ~Stream() { shutdown(); }
++};
++
++Stream *&state(Encoder e)
++{
++    return *static_cast<Stream **>(vt.storage(e));
++}
++
++OSStatus invalidate(Encoder e)
++{
++    if (auto *s = state(e)) {
++        std::lock_guard<std::mutex> hold(s->lock);
++        s->shutdown();
++    }
++    return 0;
++}
++
++void finalize(Encoder e)
++{
++    delete state(e);
++    state(e) = nullptr;
++}
++
++CFStringRef describe(Encoder)
++{
++    return (CFStringRef)CFRetain(CFSTR("Reims H.264 conference test"));
++}
++
++OSStatus start(Encoder e, void *owner, CMVideoDimensions dims)
++{
++    auto *s = state(e);
++    if (!s || !owner)
++        return invalid;
++    std::lock_guard<std::mutex> hold(s->lock);
++    if (s->invalidated || s->backend)
++        return closed;
++    TEST_LINE("open %d %d %d\n", s->usage, dims.width, dims.height);
++    // The tested conference controller sets this BEFORE start. Decline
++    // ordinary sessions and sessions for other usages.
++    if (s->usage != 1)
++        return missing;
++    const auto *available = channel.codec(codec, RGFX_VIDEO_ENCODE);
++    if (dims.width <= 0 || dims.height <= 0 || ((dims.width | dims.height) & 1) || dims.width > 1920 ||
++        dims.height > 1080 || !rgfx::video::sizeTaken(available, dims.width, dims.height))
++        return invalid;
++    // Ask for NV12 alone. When BGRA is advertised as an alternative, Tahoe's
++    // controller declines BGRA before the first call to encode.
++    auto d = dictionary(), io = dictionary();
++    auto w = number(dims.width), h = number(dims.height), nv12 = number('420v');
++    const void *values[] = {nv12};
++    auto list = nv12 ? CFArrayCreate(nullptr, values, 1, &kCFTypeArrayCallBacks) : nullptr;
++    OSStatus st = failure;
++    if (d && io && w && h && list) {
++        CFDictionarySetValue(d, kCVPixelBufferWidthKey, w);
++        CFDictionarySetValue(d, kCVPixelBufferHeightKey, h);
++        CFDictionarySetValue(d, kCVPixelBufferPixelFormatTypeKey, list);
++        CFDictionarySetValue(d, kCVPixelBufferIOSurfacePropertiesKey, io);
++        st = vt.buffers(owner, d);
++    }
++    drop(list);
++    drop(nv12);
++    drop(w);
++    drop(h);
++    drop(d);
++    drop(io);
++    if (st)
++        return st;
++    s->backend = channel.open(codec, RGFX_VIDEO_ENCODE);
++    if (!s->backend)
++        return busy;
++    s->owner = owner;
++    auto &c = s->config;
++    c.width = dims.width;
++    c.height = dims.height;
++    c.format = RGFX_VIDEO_FORMAT_NV12;
++    c.profile = RGFX_VIDEO_H264_HIGH;
++    c.rate_control = RGFX_VIDEO_RATE_CQP;
++    c.frame_rate_num = 30;
++    c.frame_rate_den = 1;
++    c.key_frame_interval = UINT32_MAX; // the controller sends forced keyframes
++    c.quality = 50;                    // Reims maps this to P1 on NVENC
++    return 0;
++}
++
++OSStatus set(Encoder e, CFStringRef key, CFTypeRef value)
++{
++    auto *s = state(e);
++    if (!s || !key || !value)
++        return invalid;
++    std::lock_guard<std::mutex> hold(s->lock);
++    if (s->invalidated)
++        return closed;
++    int n = 0;
++    if (CFEqual(key, CFSTR("EncoderUsage"))) {
++        if (s->backend || !integer(value, n))
++            return invalid;
++        s->usage = n;
++        return n == 1 ? 0 : missing;
++    }
++    if (CFEqual(key, kVTCompressionPropertyKey_RealTime))
++        return CFEqual(value, kCFBooleanTrue) ? 0 : invalid;
++    if (CFEqual(key, kVTCompressionPropertyKey_AllowFrameReordering))
++        return CFEqual(value, kCFBooleanFalse) ? 0 : invalid;
++    if (CFEqual(key, kVTCompressionPropertyKey_MaxFrameDelayCount)) {
++        if (!integer(value, n) || n < 0 || n > 1)
++            return invalid;
++        s->maxDelay = n;
++        return 0;
++    }
++    if (CFEqual(key, kVTCompressionPropertyKey_ExpectedFrameRate)) {
++        if (!integer(value, n) || n <= 0 || n > 120)
++            return invalid;
++        s->config.frame_rate_num = n;
++        return 0;
++    }
++    if (CFEqual(key, kVTCompressionPropertyKey_ProfileLevel)) {
++        if (s->index || CFGetTypeID(value) != CFStringGetTypeID())
++            return invalid;
++        CFStringRef profile = (CFStringRef)value;
++        uint32_t kind = CFStringHasPrefix(profile, CFSTR("H264_High_"))       ? RGFX_VIDEO_H264_HIGH
++                        : CFStringHasPrefix(profile, CFSTR("H264_Main_"))     ? RGFX_VIDEO_H264_MAIN
++                        : CFStringHasPrefix(profile, CFSTR("H264_Baseline_")) ? RGFX_VIDEO_H264_BASELINE
++                                                                              : 0;
++        const auto *available = channel.codec(codec, RGFX_VIDEO_ENCODE);
++        if (!kind || !available || !(available->profiles & kind))
++            return unsupported;
++        // The diagnostic accepts the usual 3.x through 5.x AVC levels.
++        uint32_t level = 0;
++        if (!CFStringHasSuffix(profile, CFSTR("AutoLevel"))) {
++            const CFIndex count = CFStringGetLength(profile);
++            if (count < 3)
++                return invalid;
++            auto major = CFStringGetCharacterAtIndex(profile, count - 3);
++            auto minor = CFStringGetCharacterAtIndex(profile, count - 1);
++            if (major < '3' || major > '5' || minor < '0' || minor > '2' ||
++                CFStringGetCharacterAtIndex(profile, count - 2) != '_')
++                return unsupported;
++            level = 10u * (major - '0') + minor - '0';
++        }
++        CFRetain(profile);
++        drop(s->profile);
++        s->profile = profile;
++        s->config.profile = kind;
++        s->config.level = level;
++        if (kind == RGFX_VIDEO_H264_BASELINE)
++            s->config.entropy = RGFX_VIDEO_ENTROPY_CAVLC;
++        TEST_LINE("profile %u %u\n", kind, level);
++        return 0;
++    }
++    if (CFEqual(key, CFSTR("H264EntropyMode"))) {
++        if (s->index)
++            return invalid;
++        if (CFEqual(value, CFSTR("CABAC")) && s->config.profile != RGFX_VIDEO_H264_BASELINE)
++            s->config.entropy = RGFX_VIDEO_ENTROPY_CABAC;
++        else if (CFEqual(value, CFSTR("CAVLC")))
++            s->config.entropy = RGFX_VIDEO_ENTROPY_CAVLC;
++        else
++            return unsupported;
++        return 0;
++    }
++    // ReferenceBufferCount has no field in this version of the Reims wire.
++    // Bitrate and GOP policy are the outer VideoToolbox controller's.
++    return unsupported;
++}
++
++OSStatus copy(Encoder e, CFStringRef key, CFAllocatorRef, void *result)
++{
++    auto *s = state(e);
++    if (!s || !key || !result)
++        return invalid;
++    std::lock_guard<std::mutex> hold(s->lock);
++    auto *out = static_cast<CFTypeRef *>(result);
++    *out = nullptr;
++    if (s->invalidated)
++        return closed;
++    if (CFEqual(key, kVTCompressionPropertyKey_RealTime) ||
++        CFEqual(key, kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder))
++        *out = CFRetain(kCFBooleanTrue);
++    else if (CFEqual(key, kVTCompressionPropertyKey_AllowFrameReordering))
++        *out = CFRetain(kCFBooleanFalse);
++    else if (CFEqual(key, kVTCompressionPropertyKey_ProfileLevel))
++        *out = CFRetain(s->profile ? s->profile : kVTProfileLevel_H264_High_AutoLevel);
++    else if (CFEqual(key, kVTCompressionPropertyKey_MaxFrameDelayCount))
++        *out = number(s->maxDelay);
++    else if (CFEqual(key, kVTCompressionPropertyKey_ExpectedFrameRate))
++        *out = number(s->config.frame_rate_num);
++    else if (CFEqual(key, kVTCompressionPropertyKey_EncoderID))
++        *out = CFRetain(REIMS_CONFERENCE_ID);
++    else
++        return unsupported;
++    return *out ? 0 : failure;
++}
++
++OSStatus supported(Encoder, CFDictionaryRef *out)
++{
++    if (!out || !descriptions)
++        return invalid;
++    *out = (CFDictionaryRef)CFRetain(descriptions);
++    return 0;
++}
++
++OSStatus makeSample(Stream &s, const conference::Picture &picture, CMTime pts, CMTime duration, CMSampleBufferRef *out)
++{
++    if (picture.sps.data) {
++        const uint8_t *sets[] = {picture.sps.data, picture.pps.data};
++        const size_t sizes[] = {picture.sps.length, picture.pps.length};
++        CMVideoFormatDescriptionRef format = nullptr;
++        auto rc = vt.format(nullptr, 2, sets, sizes, 4, &format);
++        if (rc || !format)
++            return rc ? rc : failure;
++        auto dim = CMVideoFormatDescriptionGetDimensions(format);
++        if (dim.width != int(s.config.width) || dim.height != int(s.config.height)) {
++            drop(format);
++            return failure;
++        }
++        drop(s.format);
++        s.format = format;
++    }
++    if (!s.format)
++        return failure;
++    CMBlockBufferRef block = nullptr;
++    auto rc =
++        CMBlockBufferCreateWithMemoryBlock(nullptr, nullptr, picture.size, kCFAllocatorDefault, nullptr, 0,
++                                           picture.size, kCMBlockBufferAssureMemoryNowFlag, &block);
++    if (rc || !block)
++        return rc ? rc : failure;
++    size_t available = 0;
++    char *data = nullptr;
++    rc = CMBlockBufferGetDataPointer(block, 0, &available, nullptr, &data);
++    if (!rc && !picture.write((uint8_t *)data, available))
++        rc = failure;
++    CMSampleTimingInfo timing = {duration, pts, pts}; // no reordering
++    if (!rc)
++        rc = CMSampleBufferCreateReady(nullptr, block, s.format, 1, 1, &timing, 1, &picture.size, out);
++    CFRelease(block);
++    if (rc || !*out)
++        return rc ? rc : failure;
++    // The conference controller needs a sample attachment dictionary even on
++    // an IDR. Without it Tahoe kept forcing every following frame to IDR.
++    {
++        auto attachments = CMSampleBufferGetSampleAttachmentsArray(*out, true);
++        if (!attachments || CFArrayGetCount(attachments) != 1)
++            return failure;
++        auto sample = (CFMutableDictionaryRef)CFArrayGetValueAtIndex(attachments, 0);
++        CFDictionarySetValue(sample, CFSTR("DependsOnOthers"),
++                             picture.idr ? kCFBooleanFalse : kCFBooleanTrue);
++        CFDictionarySetValue(sample, CFSTR("EarlierDisplayTimesAllowed"), kCFBooleanFalse);
++        if (!picture.idr)
++            CFDictionarySetValue(sample, kCMSampleAttachmentKey_NotSync, kCFBooleanTrue);
++    }
++    return 0;
++}
++
++OSStatus submit(Stream &s, CVImageBufferRef image, CMTime pts, CMTime duration, CFDictionaryRef options,
++                CMSampleBufferRef *out)
++{
++    if (s.invalidated || !s.backend || !s.owner)
++        return closed;
++    int qp = -1;
++    if (!options || !integer(CFDictionaryGetValue(options, CFSTR("BaseFrameQP")), qp) || qp < 0 ||
++        qp > 51) {
++        TEST_LINE("missingQP %llu\n", (unsigned long long)s.index);
++        return invalid;
++    }
++    IOSurfaceRef surface = CVPixelBufferGetIOSurface(image);
++    if (!surface || IOSurfaceGetPixelFormat(surface) != '420v' ||
++        IOSurfaceGetWidth(surface) != s.config.width || IOSurfaceGetHeight(surface) != s.config.height ||
++        IOSurfaceGetPlaneCount(surface) != 2) {
++        TEST_LINE("surfaceError %d %u\n", !!surface, CVPixelBufferGetPixelFormatType(image));
++        return invalid;
++    }
++    auto force = CFDictionaryGetValue(options, kVTEncodeFrameOptionKey_ForceKeyFrame);
++    bool key = !s.index || (force && CFEqual(force, kCFBooleanTrue));
++    rgfx::video::Encode frame{};
++    frame.settings = s.config;
++    frame.settings.qp_i = frame.settings.qp_p = frame.settings.qp_b = uint32_t(qp);
++    frame.source = surface;
++    frame.frameIndex = s.index;
++    frame.forceKeyframe = key;
++    frame.capacity = maxPacket;
++    void *token = channel.submit(s.backend, frame);
++    if (!token) {
++        TEST_LINE("submitError 1\n");
++        return failure;
++    }
++    RgfxVideoEncodeResult result{};
++    const uint8_t *bytes = nullptr;
++    OSStatus rc = failure;
++    if (channel.wait(token) == 1 && channel.read(token, &result, &bytes) &&
++        result.status == RGFX_VIDEO_ENCODE_OK && result.frame_index == frame.frameIndex &&
++        result.picture_type != RGFX_VIDEO_PICTURE_B && result.bitstream_size <= maxPacket) {
++        conference::Picture picture;
++        if (picture.read(bytes, result.bitstream_size) &&
++            picture.idr == bool(result.flags & RGFX_VIDEO_ENCODED_KEYFRAME) && (!key || picture.idr))
++            rc = makeSample(s, picture, pts, duration, out);
++        TEST_LINE("qp %llu %d %d %d %llu %d\n", (unsigned long long)s.index, qp, key, picture.idr,
++                  (unsigned long long)result.bitstream_size, int(rc));
++    } else {
++        TEST_LINE("hostError %u %llu %llu\n", result.status, (unsigned long long)result.frame_index,
++                  (unsigned long long)result.bitstream_size);
++    }
++    channel.release(token);
++    if (!rc)
++        ++s.index;
++    return rc;
++}
++
++OSStatus encode(Encoder e, void *token, CVImageBufferRef image, CMTime pts, CMTime duration,
++                CFDictionaryRef options, VTEncodeInfoFlags *flags)
++{
++    auto *s = state(e);
++    if (flags)
++        *flags = 0;
++    if (!s || !image)
++        return invalid;
++    CMSampleBufferRef sample = nullptr;
++    OSStatus rc;
++    void *owner;
++    @autoreleasepool {
++        std::lock_guard<std::mutex> hold(s->lock);
++        owner = s->owner;
++        rc = submit(*s, image, pts, duration, options, &sample);
++    }
++    // The client may query a property or invalidate during delivery.
++    if (!rc)
++        rc = vt.emit(owner, token, 0, 0, sample);
++    drop(sample);
++    return rc;
++}
++
++OSStatus complete(Encoder, CMTime)
++{
++    return 0; // every submitted frame has already been emitted before encode returns
++}
++
++// The class records use four-byte packing, including their version fields.
++// The wrapper aligns their function pointers for the Mach-O linker.
++alignas(8) const struct BaseStorage {
++    uint32_t pad;
++    CMBaseClass value;
++} base = {0, {1, sizeof(Stream *), nullptr, invalidate, finalize, describe, copy, set, nullptr, nullptr}};
++alignas(8) const struct MethodsStorage {
++    uint32_t pad;
++    EncoderMethods value;
++} methods = {0, {1, start, encode, complete, supported, {}}};
++const VTable table = {{nullptr, &base.value}, &methods.value};
++
++OSStatus create(FourCharCode type, CFAllocatorRef allocator, Encoder *out)
++{
++    if (!out || type != 'avc1')
++        return missing;
++    *out = nullptr;
++    Encoder e = nullptr;
++    auto rc = vt.make(allocator, &table.base, vt.classID(), &e);
++    if (rc || !e)
++        return rc ? rc : failure;
++    state(e) = new (std::nothrow) Stream;
++    if (!state(e)) {
++        CFRelease(e);
++        return failure;
++    }
++    *out = e;
++    return 0;
++}
++
++CFDictionaryRef makeDescriptions()
++{
++    auto type = constant("kVTPropertyTypeKey"), access = constant("kVTPropertyReadWriteStatusKey");
++    auto ro = constant("kVTPropertyReadWriteStatus_ReadOnly"),
++         rw = constant("kVTPropertyReadWriteStatus_ReadWrite");
++    auto numeric = constant("kVTPropertyType_Number"), flag = constant("kVTPropertyType_Boolean");
++    auto choice = constant("kVTPropertyType_Enumeration");
++    if (!type || !access || !ro || !rw || !numeric || !flag || !choice)
++        return nullptr;
++    const struct {
++        CFStringRef key, kind, permission;
++    } records[] = {
++        {kVTCompressionPropertyKey_ExpectedFrameRate, numeric, rw},
++        {kVTCompressionPropertyKey_MaxFrameDelayCount, numeric, rw},
++        {kVTCompressionPropertyKey_ProfileLevel, choice, rw},
++        {kVTCompressionPropertyKey_RealTime, flag, rw},
++        {kVTCompressionPropertyKey_AllowFrameReordering, flag, rw},
++        {kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder, flag, ro},
++        {kVTCompressionPropertyKey_EncoderID, choice, ro},
++    };
++    auto d = dictionary();
++    if (!d)
++        return nullptr;
++    for (const auto &r : records) {
++        auto desc = dictionary();
++        if (!desc) {
++            drop(d);
++            return nullptr;
++        }
++        CFDictionarySetValue(desc, type, r.kind);
++        CFDictionarySetValue(desc, access, r.permission);
++        CFDictionarySetValue(d, r.key, desc);
++        drop(desc);
++    }
++    return d;
++}
++
++OSStatus installInProcess()
++{
++    if (!vt.bind() || !channel.bind()) {
++        TEST_LINE("bindingError 1\n");
++        return missing;
++    }
++    const auto *available = channel.codec(codec, RGFX_VIDEO_ENCODE);
++    const auto features = channel.caps(codec);
++    if (!available || !(available->profiles & RGFX_VIDEO_H264_HIGH) ||
++        !(available->formats & RGFX_VIDEO_FORMAT_NV12) ||
++        !(features.rate_controls & (1u << RGFX_VIDEO_RATE_CQP)))
++        return missing;
++    auto key = constant("kVTVideoEncoderList_SupportedSelectionProperties");
++    descriptions = makeDescriptions();
++    if (!key || !descriptions) {
++        TEST_LINE("propertiesError 1\n");
++        drop(descriptions);
++        descriptions = nullptr;
++        return missing;
++    }
++    auto info = dictionary(), selectors = dictionary();
++    auto rating = number(1); // leave ordinary hardware encoders ahead of this fallback
++    const void *values[] = {kCFBooleanTrue};
++    auto allowed = CFArrayCreate(nullptr, values, 1, &kCFTypeArrayCallBacks);
++    OSStatus rc = failure;
++    if (info && selectors && rating && allowed) {
++        CFDictionarySetValue(selectors, kVTVideoEncoderSpecification_EnableLowLatencyRateControl, allowed);
++        CFDictionarySetValue(info, key, selectors);
++        CFDictionarySetValue(info, CFSTR("CMClassImplementationID"), REIMS_CONFERENCE_ID);
++        CFDictionarySetValue(info, CFSTR("CMClassImplementationName"),
++                             CFSTR("Reims H.264 conference test"));
++        CFDictionarySetValue(info, CFSTR("VTIsHardwareAccelerated"), kCFBooleanTrue);
++        CFDictionarySetValue(info, CFSTR("VTRating"), rating);
++        rc = vt.publish('avc1', info, create);
++    }
++    drop(allowed);
++    drop(rating);
++    drop(info);
++    drop(selectors);
++    if (rc) {
++        drop(descriptions);
++        descriptions = nullptr;
++    }
++    return rc;
++}
++} // namespace
++
++extern "C" OSStatus registerConferenceEncoder(void)
++{
++    static const OSStatus result = installInProcess();
++    return result;
++}
+diff --git a/guest/bundle/tools/conference/Makefile b/guest/bundle/tools/conference/Makefile
+new file mode 100644
+index 0000000..140297a
+--- /dev/null
++++ b/guest/bundle/tools/conference/Makefile
+@@ -0,0 +1,30 @@
++# Build in a checkout of Reims, in guest/bundle/tools/conference.
++# No installation, no modification of a driver or of another process.
++BUILD ?= ../../build/conference
++WIRE := ../../../../crates/reims-vgpu-graphics/include
++GUEST := ../../src
++SDK ?= $(shell xcrun --sdk macosx --show-sdk-path)
++C := xcrun clang
++CXX := xcrun clang++
++COMMON = -isysroot "$(SDK)" -arch x86_64 -mmacosx-version-min=15.0 -fblocks -fPIC -Os \
++         -Wall -Wextra -Werror -Wno-unused-parameter -I$(GUEST) -I$(WIRE)
++LINK = -framework Foundation -framework CoreFoundation -framework CoreMedia -framework CoreVideo \
++       -framework IOSurface -framework Metal -framework VideoToolbox
++SUPPORT = Conference.h CMBaseObjectSPI.h ReimsChannel.hpp AnnexB.hpp \
++          $(GUEST)/RgfxVideoChannel.hpp $(GUEST)/RgfxVideoStatus.hpp $(WIRE)/reims_graphics_wire.h
++
++.PHONY: all check
++all: $(BUILD)/confcheck
++$(BUILD)/Conference.o: Conference.mm $(SUPPORT) Makefile
++	@mkdir -p "$(@D)"
++	$(CXX) $(COMMON) -std=c++17 -DCONFERENCE_STANDALONE -c "$<" -o "$@"
++$(BUILD)/probe.o: probe.m Conference.h Makefile
++	@mkdir -p "$(@D)"
++	$(C) $(COMMON) -c "$<" -o "$@"
++$(BUILD)/confcheck: $(BUILD)/Conference.o $(BUILD)/probe.o
++	$(CXX) $(COMMON) $^ $(LINK) -o "$@"
++$(BUILD)/annex-test: annex_test.cpp AnnexB.hpp Makefile
++	@mkdir -p "$(@D)"
++	$(CXX) $(COMMON) -std=c++17 "$<" -o "$@"
++check: $(BUILD)/annex-test
++	"$<"
+diff --git a/guest/bundle/tools/conference/README.md b/guest/bundle/tools/conference/README.md
+new file mode 100644
+index 0000000..fe28dea
+--- /dev/null
++++ b/guest/bundle/tools/conference/README.md
+@@ -0,0 +1,60 @@
++# Reims H.264 conferencing experiment
++
++This diagnostic registers a hardware H.264 encoder in its own process on Intel Tahoe. It uses synthetic frames, requires the exact Reims guest video ABI from commit `926083754f2818010fbcc32137a28ef0db3d1072` and was measured on macOS 26.7.4. Registration ends when the test exits. It cannot enable the encoder for other apps.
++
++## Build the standalone probe
++
++Apply the first patch from the Reims source root. With a recent Mac SDK and Xcode command line tools, run the following commands from that checkout.
++
++```sh
++cd guest/bundle/tools/conference
++make check
++make
++```
++
++The build emits `guest/bundle/build/conference/confcheck`. Run the matrix in an x86-64 guest with the matching Reims Metal driver already installed. If building on a different Mac, copy the binary and `run.sh` into a fresh guest directory and give the binary path explicitly.
++
++```sh
++sh run.sh ./confcheck conference-results
++```
++
++In the checkout itself, `sh run.sh` uses the default build path. It creates a new results directory and refuses to overwrite an existing directory. Each trial gets a fresh process. The sole video source is a generated moving pattern. The run needs no administrator, account, microphone, capture permission or network. The deadline is 25 seconds per process.
++
++Use Python 3 and FFmpeg with ffprobe and the trace_headers bitstream filter to check the results.
++
++```sh
++python3 verify.py conference-results
++```
++
++The checker writes `verified.csv` and `quality.csv`. It verifies the precise matrix used on this VM, including its two stock failures. A newer system that supports the mode natively may fail those expectations for good reasons. The decoder checks 1280 × 800, frame count and order, the motion of the bright stripe, keyframes, sync metadata and one H.264 slice per picture. It compares each initial luma slice QP to the actual value received from VideoToolbox. It does not measure per-block quantization or network delay.
++
++## Read the cases
++
++The executable accepts `MODE OUTPUT_FILE VARIANT`. It creates a new Annex B stream only after the encoding run. A mode of 0 expects stock session creation to fail with −12903 on the reference guest.
++
++| Mode | Request |
++| --- | --- |
++| 0 | Stock, hardware enabled and low-latency rate control requested |
++| 1 | Stock, ordinary H.264 |
++| 2 | Registration active, ordinary H.264 must still select GVA |
++| 3 | Hardware enabled, low latency requested |
++| 4 | Hardware required, low latency requested |
++| 5 | Low latency requested alone |
++| 6 | Reproduce the stock failure first, register twice in that process, open a spare session, encode with another session, close both and create a fresh session |
++| 7 | Same selection as 3, with an output handler per input and no explicit MaxFrameDelayCount |
++
++Variants 0, 1 and 2 supply BGRA, IOSurface-backed BGRA and IOSurface-backed NV12 respectively. Variants 3, 4 and 5 add a large moving texture to NV12 at 0.5, 3.5 and 8.5 Mbps. Variants 6 and 7 use a smaller texture at 0.5 and 3.5 Mbps. Variant 8 uses the smaller texture and changes its target from 3.5 to 0.5 to 3.5 Mbps at inputs 30 and 60. These are requested averages, not hard caps. Each trial submits 90 inputs over approximately three seconds at 30 fps. Input 37 requests a new keyframe.
++
++## Design and boundaries
++
++- `Conference.mm` uses private VideoToolbox and CoreMedia interfaces. The ABI may change. Registration has a low rating and the factory accepts the observed conference usage 1. The controller manages the bitrate and GOP. The encoder requires an explicit BaseFrameQP for each picture and submits it as the Reims constant QP for that picture. It declines unsupported keys such as ReferenceBufferCount. It does not promise temporal layers, long-term references, HEVC or arbitrary profiles.
++- `ReimsChannel.hpp` binds only to the already loaded Reims Metal bundle in the standalone probe, after checking wire version 3. This version marker alone does not establish C++ ABI compatibility. Use the pinned build. The separate experimental bundle target uses direct C++ linkage instead.
++- The provider requests 420v NV12 IOSurfaces. The controller converts the two BGRA sources tested. The synchronous submission waits for Reims to complete the frame, bounded externally by the test process deadline. Each session has its own settings, format and lock. A spare open session exercises overlapping lifetimes, not simultaneous streaming under load.
++- `AnnexB.hpp` reads Reims-generated AVC access units. SPS and PPS become the CoreMedia format description. The remaining units receive four-byte lengths. Every output has a sample attachment dictionary, including sync pictures. Only non-sync pictures carry NotSync. This matters on this Tahoe build.
++- The experiment limits pictures to even dimensions up to 1920 × 1080 and access units to 4 MiB. Only 1280 × 800 was validated. The probe requests High AutoLevel with no reordering. This is research code, with no production or compatibility guarantee.
++
++## Sources and licensing
++
++The provider builds on the [Reims guest video channel](https://github.com/steelbrain/reims-vgpu/blob/926083754f2818010fbcc32137a28ef0db3d1072/guest/bundle/src/RgfxVideoChannel.hpp). Apple's [conferencing example](https://developer.apple.com/documentation/videotoolbox/encoding-video-for-low-latency-conferencing) describes the public client request. The [NVEncVT encoder ABI notes](https://github.com/mickys/nvenc/blob/90d1d6a291fac6e7bccd5689b5a04971fe46d214/docs/vt-encoder.md) and [NullMoth selection test](https://github.com/nullmoth/nvidia-macos-driver/blob/680aeb08247197aa05c7f380f4ff59189a7bc4ef/tools/test_nvencvt_lowlatency.py) informed the independent registration experiment. No native NVIDIA macOS driver is needed.
++
++The Reims-related source follows the upstream GPL-2.0-or-later OR LGPL-3.0-or-later licensing. The [WebKit header](https://github.com/WebKit/WebKit/blob/3bfbc200370710495ffa440abdd31b943c83ad7a/Source/ThirdParty/libwebrtc/Source/webrtc/webkit_sdk/WebKit/CMBaseObjectSPI.h) retains its copyright and two-clause BSD terms. Its include test was adjusted for the cross-build.
+diff --git a/guest/bundle/tools/conference/ReimsChannel.hpp b/guest/bundle/tools/conference/ReimsChannel.hpp
+new file mode 100644
+index 0000000..ab01daa
+--- /dev/null
++++ b/guest/bundle/tools/conference/ReimsChannel.hpp
+@@ -0,0 +1,65 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
++// Test program bindings to the Reims version named in the README. For an
++// in-tree build use normal C++ linkage, not the standalone symbol lookup.
++#pragma once
++#include "RgfxVideoChannel.hpp"
++#include "RgfxVideoStatus.hpp"
++
++#ifdef CONFERENCE_STANDALONE
++#include <dlfcn.h>
++#include <unistd.h>
++extern "C" id MTLCreateSystemDefaultDevice(void);
++#endif
++
++namespace conference
++{
++struct Channel {
++    decltype(&rgfx::video::hostCodec) codec = nullptr;
++    decltype(&rgfx::video::encodeCaps) caps = nullptr;
++    decltype(&rgfx::video::openSession) open = nullptr;
++    decltype(&rgfx::video::closeSession) close = nullptr;
++    decltype(&rgfx::video::encode) submit = nullptr;
++    decltype(&rgfx::video::waitToken) wait = nullptr;
++    decltype(&rgfx::video::encodeResult) read = nullptr;
++    decltype(&rgfx::video::releaseToken) release = nullptr;
++
++    bool bind()
++    {
++#ifdef CONFERENCE_STANDALONE
++        static_assert(RGFX_VERSION == 3, "Review the Reims ABI before using another wire version");
++        constexpr const char *bundle =
++            "/Library/GPUBundles/reims-graphics.bundle/Contents/MacOS/reims-graphics";
++        constexpr const char *version =
++            "/Library/GPUBundles/reims-graphics.bundle/Contents/Resources/wire-version-3";
++        if (!MTLCreateSystemDefaultDevice() || access(version, F_OK) != 0)
++            return false;
++        // Only the system-selected Metal device already loaded in this test
++        // process. Keep the reference for the lifetime of its VT registry.
++        void *module = dlopen(bundle, RTLD_NOLOAD | RTLD_LAZY | RTLD_LOCAL);
++        if (!module)
++            return false;
++        codec = reinterpret_cast<decltype(codec)>(dlsym(module, "_ZN4rgfx5video9hostCodecEjj"));
++        caps = reinterpret_cast<decltype(caps)>(dlsym(module, "_ZN4rgfx5video10encodeCapsEj"));
++        open = reinterpret_cast<decltype(open)>(dlsym(module, "_ZN4rgfx5video11openSessionEjj"));
++        close =
++            reinterpret_cast<decltype(close)>(dlsym(module, "_ZN4rgfx5video12closeSessionEPNS0_7SessionE"));
++        submit = reinterpret_cast<decltype(submit)>(
++            dlsym(module, "_ZN4rgfx5video6encodeEPNS0_7SessionERKNS0_6EncodeE"));
++        wait = reinterpret_cast<decltype(wait)>(dlsym(module, "_ZN4rgfx5video9waitTokenEPv"));
++        read = reinterpret_cast<decltype(read)>(
++            dlsym(module, "_ZN4rgfx5video12encodeResultEPvP21RgfxVideoEncodeResultPPKh"));
++        release = reinterpret_cast<decltype(release)>(dlsym(module, "_ZN4rgfx5video12releaseTokenEPv"));
++#else
++        codec = &rgfx::video::hostCodec;
++        caps = &rgfx::video::encodeCaps;
++        open = &rgfx::video::openSession;
++        close = &rgfx::video::closeSession;
++        submit = &rgfx::video::encode;
++        wait = &rgfx::video::waitToken;
++        read = &rgfx::video::encodeResult;
++        release = &rgfx::video::releaseToken;
++#endif
++        return codec && caps && open && close && submit && wait && read && release;
++    }
++};
++} // namespace conference
+diff --git a/guest/bundle/tools/conference/annex_test.cpp b/guest/bundle/tools/conference/annex_test.cpp
+new file mode 100644
+index 0000000..501fdfb
+--- /dev/null
++++ b/guest/bundle/tools/conference/annex_test.cpp
+@@ -0,0 +1,37 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
++#include "AnnexB.hpp"
++#include <cassert>
++#include <cstdio>
++#include <initializer_list>
++
++int main()
++{
++    conference::Picture picture;
++    const uint8_t key[] = {0, 0, 0, 1, 9, 16, 0, 0, 1, 103, 100, 0, 40, 0,   0,  0, 1, 104, 12,
++                           0, 0, 1, 6, 1, 0,  0, 3, 1, 0,   0,   0, 1,  101, 23, 1, 0, 0};
++    assert(picture.read(key, sizeof(key)));
++    assert(picture.idr && picture.count == 2 && picture.sps.length == 4 && picture.pps.length == 2);
++    uint8_t out[32] = {};
++    const uint8_t expect[] = {0, 0, 0, 6, 6, 1, 0, 0, 3, 1, 0, 0, 0, 3, 101, 23, 1};
++    assert(picture.size == sizeof(expect));
++    assert(!picture.write(out, sizeof(expect) - 1));
++    assert(picture.write(out, sizeof(expect)));
++    assert(std::memcmp(out, expect, sizeof(expect)) == 0);
++    const uint8_t inter[] = {0, 0, 1, 65, 22, 0, 0, 1, 65, 23};
++    assert(picture.read(inter, sizeof(inter)) && !picture.idr && picture.count == 2);
++    assert(!picture.read(nullptr, 1));
++    auto reject = [&](std::initializer_list<uint8_t> bytes) {
++        assert(!picture.read(bytes.begin(), bytes.size()));
++    };
++    reject({});
++    reject({0, 0, 0, 0, 0});
++    reject({0, 0, 1, 0, 0, 1, 65});
++    reject({1, 0, 0, 1, 65});
++    reject({0, 0, 1, 103, 1, 0, 0, 1, 65});
++    reject({0, 0, 1, 101, 10});
++    reject({0, 0, 1, 65, 0, 0, 1});
++    reject({0, 0, 1, 65, 0, 0, 1, 101});
++    reject({0, 0, 1, 0x81, 2});
++    reject({0, 0, 1, 6, 55});
++    std::puts("Annex B and AVCC checks passed");
++}
+diff --git a/guest/bundle/tools/conference/probe.m b/guest/bundle/tools/conference/probe.m
+new file mode 100644
+index 0000000..caf5c1b
+--- /dev/null
++++ b/guest/bundle/tools/conference/probe.m
+@@ -0,0 +1,473 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
++// Driver experiment on self-generated frames. Each test is a separate process.
++#include "Conference.h"
++#include <CoreFoundation/CoreFoundation.h>
++#include <CoreMedia/CMBlockBuffer.h>
++#include <CoreMedia/CMFormatDescription.h>
++#include <CoreMedia/CMSampleBuffer.h>
++#include <CoreVideo/CoreVideo.h>
++#include <VideoToolbox/VTCompressionSession.h>
++#include <VideoToolbox/VTCompressionProperties.h>
++#include <VideoToolbox/VTVideoEncoderList.h>
++#include <dlfcn.h>
++#include <pthread.h>
++#include <stdatomic.h>
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++#include <unistd.h>
++
++enum { W = 1280, H = 800, FPS = 30, N = 90 };
++#define LL kVTVideoEncoderSpecification_EnableLowLatencyRateControl
++#define HW kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder
++#define NEED kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder
++#define ISHW kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder
++#define REAL kVTCompressionPropertyKey_RealTime
++#define REORDER kVTCompressionPropertyKey_AllowFrameReordering
++#define DELAY_LIMIT kVTCompressionPropertyKey_MaxFrameDelayCount
++#define RATE kVTCompressionPropertyKey_AverageBitRate
++#define SPEED kVTCompressionPropertyKey_ExpectedFrameRate
++#define PROF kVTCompressionPropertyKey_ProfileLevel
++#define GOP kVTCompressionPropertyKey_MaxKeyFrameInterval
++#define UID REIMS_CONFERENCE_ID
++
++static CFMutableDictionaryRef dict(void)
++{
++    CFMutableDictionaryRef d = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks,
++                                                         &kCFTypeDictionaryValueCallBacks);
++    if (!d)
++        exit(20);
++    return d;
++}
++static CFNumberRef number(int value)
++{
++    CFNumberRef n = CFNumberCreate(NULL, kCFNumberIntType, &value);
++    if (!n)
++        exit(20);
++    return n;
++}
++static int put(VTCompressionSessionRef session, CFStringRef key, int value)
++{
++    CFNumberRef v = number(value);
++    OSStatus st = VTSessionSetProperty(session, key, v);
++    CFRelease(v);
++    return st;
++}
++static int isTrue(CFTypeRef v)
++{
++    return v && CFEqual(v, kCFBooleanTrue);
++}
++static const char *family(CFTypeRef val)
++{
++    if (!val || CFGetTypeID(val) != CFStringGetTypeID())
++        return "unknown";
++    if (CFEqual(val, UID))
++        return "reims";
++    if (CFStringFind(val, CFSTR(".gva"), kCFCompareCaseInsensitive).location != kCFNotFound)
++        return "gva";
++    if (CFStringFind(val, CFSTR(".rtvc"), kCFCompareCaseInsensitive).location != kCFNotFound)
++        return "rtvc";
++    return "other";
++}
++static int describe(VTCompressionSessionRef s, const char *which, int mustBeGva)
++{
++    CFTypeRef id = NULL, hw = NULL;
++    int a = VTSessionCopyProperty(s, kVTCompressionPropertyKey_EncoderID, NULL, &id);
++    int b = VTSessionCopyProperty(s, ISHW, NULL, &hw);
++    const char *name = family(id);
++    printf("selected %s %d %s %d %d\n", which, a, name, b, isTrue(hw));
++    int ok = (!a && !b && isTrue(hw) && !strcmp(name, mustBeGva ? "gva" : "reims"));
++    if (id)
++        CFRelease(id);
++    if (hw)
++        CFRelease(hw);
++    return ok;
++}
++static int bitrate = 4500000;
++static int complexScene, adaptive, skipDelay;
++static int configure(VTCompressionSessionRef s, const char *which)
++{
++    int a = VTSessionSetProperty(s, PROF, kVTProfileLevel_H264_High_AutoLevel);
++    int b = VTSessionSetProperty(s, REAL, kCFBooleanTrue);
++    int c = VTSessionSetProperty(s, REORDER, kCFBooleanFalse);
++    int d = put(s, SPEED, FPS), e = put(s, RATE, bitrate), f = skipDelay ? 0 : put(s, DELAY_LIMIT, 1),
++        g = put(s, GOP, 60);
++    printf("delaySet %d\n", !skipDelay);
++    printf("config %s %d %d %d %d %d %d %d\n", which, a, b, c, d, e, f, g);
++    return !(a || b || c || d || e || f || g);
++}
++
++static int inputMode;
++static pthread_mutex_t mux = PTHREAD_MUTEX_INITIALIZER;
++
++// Record only the synthetic samples received by the ordinary client of this
++// experiment. Save Annex B for an independent decoder after callbacks finish.
++static CMSampleBufferRef video[N];
++static long long submitted[N], returned[N];
++static atomic_int delivered, dropped, invalidResult;
++static bool lost[N];
++static long long micros(void)
++{
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return 1000000LL * ts.tv_sec + ts.tv_nsec / 1000;
++}
++static int compareTime(const void *a, const void *b)
++{
++    long long x = *(const long long *)a, y = *(const long long *)b;
++    return (x > y) - (x < y);
++}
++static void output(void *ctx, void *ref, OSStatus st, VTEncodeInfoFlags flags, CMSampleBufferRef sample)
++{
++    long long t = micros();
++    uintptr_t n = (uintptr_t)ref;
++    if (st || n < 1 || n > N) {
++        invalidResult = st ? st : 1;
++        return;
++    }
++    if (!sample && !(flags & kVTEncodeInfo_FrameDropped)) {
++        printf("missingSample %d %d\n", (int)n - 1, (int)flags);
++        invalidResult = 1;
++        return;
++    }
++    pthread_mutex_lock(&mux);
++    int i = (int)n - 1;
++    if (video[i] || lost[i])
++        invalidResult = 2;
++    else if (!sample) {
++        lost[i] = true;
++        ++dropped;
++    } else {
++        video[i] = (CMSampleBufferRef)CFRetain(sample);
++        returned[i] = t;
++        ++delivered;
++    }
++    pthread_mutex_unlock(&mux);
++}
++static int writeNal(FILE *file, const uint8_t *p, size_t n)
++{
++    static const uint8_t prefix[] = {0, 0, 0, 1};
++    return p && n && fwrite(prefix, 1, 4, file) == 4 && fwrite(p, 1, n, file) == n;
++}
++static int packet(FILE *file, CMSampleBufferRef sample, int index)
++{
++    CMFormatDescriptionRef fmt = CMSampleBufferGetFormatDescription(sample);
++    CMBlockBufferRef block = CMSampleBufferGetDataBuffer(sample);
++    CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sample, false);
++    CFDictionaryRef first =
++        attachments && CFArrayGetCount(attachments) > 0 ? CFArrayGetValueAtIndex(attachments, 0) : NULL;
++    if (index == 0 || index == 1 || index == 37) {
++        CFTypeRef flag = first ? CFDictionaryGetValue(first, kCMSampleAttachmentKey_NotSync) : NULL;
++        printf("notSync %d %d %d\n", index, !!flag, isTrue(flag));
++    }
++    if (!fmt || !block ||
++        CMTimeCompare(CMSampleBufferGetPresentationTimeStamp(sample), CMTimeMake(index, FPS)))
++        return 0;
++    CMVideoDimensions dims = CMVideoFormatDescriptionGetDimensions(fmt);
++    if (dims.width != W || dims.height != H)
++        return 0;
++    int len = 0;
++    size_t sets = 0, bytes = 0;
++    const uint8_t *p = NULL;
++    if (CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, 0, &p, &bytes, &sets, &len) || len < 1 ||
++        len > 4 || sets < 2 || sets > 32)
++        return 0;
++    if (index == 0) {
++        for (size_t j = 0; j < sets; j++) {
++            if (CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, j, &p, &bytes, NULL, NULL) ||
++                bytes > 65536 || !writeNal(file, p, bytes))
++                return 0;
++        }
++    }
++    size_t total = CMBlockBufferGetDataLength(block);
++    if (!total || total > 2 * 1024 * 1024)
++        return 0;
++    uint8_t *b = malloc(total);
++    if (!b)
++        return 0;
++    size_t at = 0;
++    if (!CMBlockBufferCopyDataBytes(block, 0, total, b)) {
++        while (total - at >= (size_t)len) {
++            uint32_t size = 0;
++            for (int x = 0; x < len; x++)
++                size = (size << 8) | b[at++];
++            if (!size || size > total - at || !writeNal(file, b + at, size)) {
++                free(b);
++                return 0;
++            }
++            at += size;
++        }
++    }
++    free(b);
++    return at == total;
++}
++static int save(const char *path)
++{
++    FILE *file = fopen(path, "wbx");
++    if (!file)
++        return 0;
++    int written = 0;
++    for (int i = 0; i < N; i++) {
++        if (lost[i]) {
++            printf("dropped %d\n", i);
++            continue;
++        }
++        if (!video[i] || !packet(file, video[i], i))
++            break;
++        ++written;
++    }
++    int rc = fclose(file);
++    printf("annexB %d %d\n", written, rc);
++    return !rc && written > 0 && written == delivered;
++}
++
++static CVPixelBufferRef pattern(int n)
++{
++    CVPixelBufferRef f = NULL;
++    CFMutableDictionaryRef d = dict(), io = dict();
++    if (inputMode)
++        CFDictionarySetValue(d, kCVPixelBufferIOSurfacePropertiesKey, io);
++    int rc = CVPixelBufferCreate(NULL, W, H, inputMode == 2 ? '420v' : 'BGRA', inputMode ? d : NULL, &f);
++    CFRelease(d);
++    CFRelease(io);
++    if (rc || !f)
++        return NULL;
++    if (CVPixelBufferLockBaseAddress(f, 0)) {
++        CFRelease(f);
++        return NULL;
++    }
++    if (inputMode == 2) {
++        int ok = CVPixelBufferGetPlaneCount(f) == 2;
++        for (unsigned plane = 0; plane < 2 && ok; plane++) {
++            uint8_t *p = CVPixelBufferGetBaseAddressOfPlane(f, plane);
++            size_t step = CVPixelBufferGetBytesPerRowOfPlane(f, plane);
++            int rows = plane ? H / 2 : H;
++            if (!p || step < W || step > 4 * W || CVPixelBufferGetHeightOfPlane(f, plane) != (size_t)rows) {
++                ok = 0;
++                break;
++            }
++            for (int r = 0; r < rows; r++) {
++                memset(p + r * step, plane ? 128 : 32 + 8 * (r / 60), step);
++                if (!plane && complexScene && r < (complexScene == 2 ? 80 : 384)) {
++                    // A repeatable moving luma texture in the upper portion;
++                    // the lower region still contains the verification stripe.
++                    unsigned k = 1 + ((unsigned)r * 73);
++                    for (int x = 0; x < W; x++) {
++                        k = k * 1664525u + 1013904223u;
++                        p[r * step + (x + n * 7) % W] = (uint8_t)(48 + (k >> 25));
++                    }
++                }
++                if (!plane)
++                    memset(p + r * step + n * 12 % (W - 128), 208, 128);
++            }
++        }
++        CVPixelBufferUnlockBaseAddress(f, 0);
++        if (!ok) {
++            CFRelease(f);
++            return NULL;
++        }
++        return f;
++    }
++    uint8_t *base = CVPixelBufferGetBaseAddress(f);
++    size_t pitch = CVPixelBufferGetBytesPerRow(f);
++    if (!base || pitch < W * 4 || pitch > W * 8 || CVPixelBufferGetHeight(f) != H) {
++        CVPixelBufferUnlockBaseAddress(f, 0);
++        CFRelease(f);
++        return NULL;
++    }
++    for (int row = 0; row < H; row++) {
++        uint8_t *dst = base + row * pitch;
++        int x0 = n * 12 % (W - 128);
++        for (int x = 0; x < W; x++) {
++            int gray = (x >= x0 && x < x0 + 128) ? 224 : 20 + (row / 60) * 9;
++            dst[4 * x] = dst[4 * x + 1] = dst[4 * x + 2] = (uint8_t)gray;
++            dst[4 * x + 3] = 255;
++        }
++    }
++    CVPixelBufferUnlockBaseAddress(f, 0);
++    return f;
++}
++typedef void (^Handler)(OSStatus, VTEncodeInfoFlags, CMSampleBufferRef);
++typedef OSStatus (*SubmitWithHandler)(VTCompressionSessionRef, CVImageBufferRef, CMTime, CMTime,
++                                      CFDictionaryRef, VTEncodeInfoFlags *, Handler);
++static int exercise(VTCompressionSessionRef s, int withHandler, const char *path)
++{
++    SubmitWithHandler send = dlsym(RTLD_DEFAULT, "VTCompressionSessionEncodeFrameWithOutputHandler");
++    if (withHandler && !send)
++        return 9;
++    CFMutableDictionaryRef force = dict();
++    CFDictionarySetValue(force, kVTEncodeFrameOptionKey_ForceKeyFrame, kCFBooleanTrue);
++    long long t0 = micros();
++    int sent = 0, err = 0;
++    for (int j = 0; j < N; j++) {
++        if (adaptive && (j == 30 || j == 60)) {
++            int bps = j == 30 ? 500000 : 3500000;
++            int changed = put(s, RATE, bps);
++            printf("change %d %d %d\n", j, bps, changed);
++            if (changed) {
++                err = changed;
++                break;
++            }
++        }
++        CVPixelBufferRef f = pattern(j);
++        if (!f) {
++            err = 1;
++            break;
++        }
++        CMTime pts = CMTimeMake(j, FPS), dur = CMTimeMake(1, FPS);
++        CFDictionaryRef opts = j == 37 ? force : NULL;
++        void *ref = (void *)(uintptr_t)(j + 1);
++        long long wait = t0 + (long long)j * 1000000 / FPS - micros();
++        if (wait > 0 && wait < 50000)
++            usleep((useconds_t)wait);
++        submitted[j] = micros();
++        if (withHandler) {
++            err = send(s, f, pts, dur, opts, NULL,
++                       ^(OSStatus st, VTEncodeInfoFlags flags, CMSampleBufferRef b) {
++                         output(NULL, ref, st, flags, b);
++                       });
++        } else {
++            err = VTCompressionSessionEncodeFrame(s, f, pts, dur, opts, ref, NULL);
++        }
++        CFRelease(f);
++        if (err || invalidResult)
++            break;
++        ++sent;
++    }
++    CFRelease(force);
++    usleep(34000);
++    int before = delivered;
++    int complete = VTCompressionSessionCompleteFrames(s, kCMTimeInvalid);
++    int onTime = 0, n = 0;
++    long long times[N] = {0};
++    for (int j = 0; j < N; j++) {
++        if (submitted[j] && returned[j] >= submitted[j]) {
++            times[n++] = returned[j] - submitted[j];
++            onTime += (times[n - 1] <= 33333);
++        }
++    }
++    printf("frames %d %d %d %d %d %d %d %d\n", N, sent, before, (int)delivered, err, complete,
++           (int)invalidResult, onTime);
++    if (n) {
++        qsort(times, n, sizeof(long long), compareTime);
++        printf("latency_us %d %lld %lld %lld %lld\n", n, times[(n - 1) / 2], times[(n * 95 + 99) / 100 - 1],
++               times[n - 1], returned[0] - submitted[0]);
++    }
++    for (int j = 0; j < N; j++)
++        if (submitted[j] && returned[j] >= submitted[j])
++            printf("elapsed %d %lld\n", j, returned[j] - submitted[j]);
++    printf("controllerDrops %d\n", (int)dropped);
++    if (n != delivered || delivered + dropped != N || invalidResult || err || complete)
++        return 10;
++    return save(path) ? 0 : 11;
++}
++
++// Exercise registration after an actual failed request. Hold one additional
++// low-latency session open during the measured run. It receives no frames.
++static int spareSession(int stock, VTCompressionSessionRef *out)
++{
++    CFMutableDictionaryRef d = dict();
++    CFDictionarySetValue(d, HW, kCFBooleanTrue);
++    CFDictionarySetValue(d, LL, kCFBooleanTrue);
++    int rc = VTCompressionSessionCreate(NULL, W, H, 'avc1', d, NULL, NULL, output, NULL, out);
++    CFRelease(d);
++    printf("spare %d %d\n", stock, rc);
++    if (stock)
++        return rc == -12903 && !*out;
++    return !rc && *out && describe(*out, "spare", false);
++}
++static void closeSession(VTCompressionSessionRef s)
++{
++    if (s) {
++        VTCompressionSessionInvalidate(s);
++        CFRelease(s);
++    }
++}
++static int run(int mode, const char *path)
++{
++    VTCompressionSessionRef spare = NULL;
++    if (mode == 6 && !spareSession(1, &spare)) {
++        closeSession(spare);
++        return 14;
++    }
++    bool reg = mode >= 2;
++    bool request = mode != 1 && mode != 2;
++    bool plain = !reg || !request;
++    bool block = mode == 7;
++    // Only properties linked by both observed client libraries in this mode.
++    // The original client does not need to set MaxFrameDelayCount.
++    skipDelay = block;
++    if (reg) {
++        int rc = registerConferenceEncoder();
++        printf("register %d\n", rc);
++        if (rc)
++            return 3;
++    }
++    if (mode == 6 && (registerConferenceEncoder() != 0 || !spareSession(0, &spare))) {
++        closeSession(spare);
++        return 15;
++    }
++    CFMutableDictionaryRef spec = dict();
++    if (mode != 5)
++        CFDictionarySetValue(spec, mode == 4 ? NEED : HW, kCFBooleanTrue);
++    if (request)
++        CFDictionarySetValue(spec, LL, kCFBooleanTrue);
++    VTCompressionSessionRef s = NULL;
++    long long start = micros();
++    int st =
++        VTCompressionSessionCreate(NULL, W, H, 'avc1', spec, NULL, NULL, block ? NULL : output, NULL, &s);
++    printf("create %d %lld\n", st, micros() - start);
++    CFRelease(spec);
++    int rc = 0;
++    if (st || !s)
++        rc = (mode == 0 && st == -12903) ? 0 : 4;
++    else if (!describe(s, "client", plain))
++        rc = 5;
++    else if (mode == 0)
++        rc = 6;
++    else if (!configure(s, "client"))
++        rc = 8;
++    else {
++        int prep = VTCompressionSessionPrepareToEncodeFrames(s);
++        printf("prepare %d\n", prep);
++        rc = prep ? 12 : exercise(s, block, path);
++    }
++    closeSession(s);
++    closeSession(spare);
++    if (mode == 6 && !rc) {
++        spare = NULL;
++        if (!spareSession(0, &spare))
++            rc = 16;
++        closeSession(spare);
++    }
++    for (int i = 0; i < N; i++)
++        if (video[i])
++            CFRelease(video[i]);
++    return rc;
++}
++int main(int argc, char **argv)
++{
++    if (argc != 4 || strlen(argv[1]) != 1 || argv[1][0] < '0' || argv[1][0] > '7' || strlen(argv[3]) != 1 ||
++        argv[3][0] < '0' || argv[3][0] > '8')
++        return 64;
++    alarm(25);
++    setbuf(stdout, NULL);
++    int mode = argv[1][0] - '0', variant = argv[3][0] - '0';
++    inputMode = variant < 3 ? variant : 2;
++    complexScene = variant >= 6 ? 2 : variant >= 3;
++    if (variant == 3 || variant == 6)
++        bitrate = 500000;
++    if (variant == 4 || variant == 7 || variant == 8)
++        bitrate = 3500000;
++    adaptive = variant == 8;
++    if (variant == 5)
++        bitrate = 8500000;
++    printf("mode %d %d %d %d\n", mode, inputMode, complexScene, bitrate);
++    @autoreleasepool {
++        return run(mode, argv[2]);
++    }
++}
+diff --git a/guest/bundle/tools/conference/run.sh b/guest/bundle/tools/conference/run.sh
+new file mode 100755
+index 0000000..6b53ee2
+--- /dev/null
++++ b/guest/bundle/tools/conference/run.sh
+@@ -0,0 +1,45 @@
++#!/bin/sh
++# Run the same fixed matrix as the lab, with a new process for each case.
++# No installation, network, screen capture, microphones or system logs.
++set -eu
++umask 077
++bin=${1:-../../build/conference/confcheck}
++out=${2:-conference-results}
++test -x "$bin" || { echo "Build confcheck first." >&2;exit 2; }
++mkdir "$out" || exit 2
++status=0
++i=0
++trial(){
++    i=$((i+1))
++    echo "trial $i $1"
++    rc=0
++    "$bin" "$1" "$out/v$i.264" "$2" || rc=$?
++    echo "exit $rc"
++    if [ "$rc" -ne 0 ];then status=1;fi
++    if [ -f "$out/v$i.264" ];then
++        digest=$(shasum -a 256 "$out/v$i.264" | awk '{print $1}')
++        echo "stream $i $digest"
++    fi
++}
++{
++    echo 'BEGIN H'
++    trial 0 2
++    trial 2 2
++    trial 3 2
++    trial 4 2
++    trial 5 2
++    trial 6 2
++    trial 7 0
++    trial 7 1
++    trial 7 2
++    trial 3 3
++    trial 3 4
++    trial 3 5
++    trial 7 6
++    trial 7 7
++    trial 7 8
++    trial 0 2
++    echo 'END H'
++} >"$out/guest-results.txt"
++echo "Saved the results in $out."
++exit "$status"
+diff --git a/guest/bundle/tools/conference/verify.py b/guest/bundle/tools/conference/verify.py
+new file mode 100644
+index 0000000..381e13c
+--- /dev/null
++++ b/guest/bundle/tools/conference/verify.py
+@@ -0,0 +1,158 @@
++"""Verify synthetic conference results with an independent H.264 decoder.
++
++Run as 'python3 verify.py DIRECTORY' with guest-results.txt and v1.264, v2.264,
++etc. No third-party Python packages. Requires ffmpeg/ffprobe with trace_headers.
++"""
++import csv
++import hashlib
++import json
++import math
++from pathlib import Path
++import re
++import subprocess
++import sys
++
++
++def check(condition, error):
++    if not condition:
++        raise ValueError(error)
++
++
++def tool(name, data, args, level="error"):
++    cmd = [name, "-v", level, "-protocol_whitelist", "pipe", "-threads", "1"]
++    if name == "ffmpeg":
++        cmd += ["-nostdin", "-xerror"]
++    cmd += ["-f", "h264", "-i", "pipe:0"] + args
++    p = subprocess.run(cmd, input=data, capture_output=True, check=True, timeout=30)
++    return p.stderr if level == "info" else p.stdout
++
++
++def slice_qp(data):
++    text = tool("ffmpeg", data, ["-c", "copy", "-bsf:v", "trace_headers", "-f", "null", "-"], "info")
++    names = rb"\b(pic_init_qp_minus26|slice_qp_delta|pic_parameter_set_id|first_mb_in_slice)\s+[01]+\s+=\s+(-?\d+)"
++    base, qps = None, []
++    for key, value in re.findall(names, text):
++        value = int(value)
++        if key in (b"pic_parameter_set_id", b"first_mb_in_slice"):
++            check(value == 0, "The lab verifier expects one PPS and one slice per picture")
++        if key == b"pic_init_qp_minus26":
++            base = 26 + value
++        if key == b"slice_qp_delta":
++            check(base is not None and 0 <= base + value <= 51, "Invalid luma slice QP")
++            qps.append(base + value)
++    return qps
++
++
++def decode(data, kept):
++    fields = "frame=key_frame,width,height,pict_type"
++    obj = tool("ffprobe", data, ["-show_entries", fields, "-of", "json"])
++    images = json.loads(obj)["frames"]
++    check(len(images) == len(kept), "Wrong number of decoded frames")
++    check(all((f["width"], f["height"]) == (1280, 800) for f in images), "Wrong resolution")
++    check(all(f["pict_type"] in ("I", "P") for f in images), "Unexpected frame reordering")
++    keys = [i for i, f in zip(kept, images) if f["key_frame"]]
++    check(len(keys) == 2 and keys[0] == 0 and 37 <= keys[1] <= 40, f"Keyframes {keys}")
++    if 37 in kept:
++        check(37 in keys, "The retained forced keyframe is missing")
++    # Compare the moving strip to its source position on every output frame,
++    # using original input indices to account for VT's explicit drop events.
++    raw = tool("ffmpeg", data, ["-vf", "crop=1280:2:0:400,extractplanes=y", "-frames:v", "91",
++                               "-pix_fmt", "gray", "-f", "rawvideo", "pipe:1"])
++    check(len(raw) == len(images) * 2560, "Truncated decoded frames")
++    errors = []
++    for j, i in enumerate(kept):
++        pixels = raw[2560*j:2560*j+1280]
++        bright = [k for k, lum in enumerate(pixels) if lum > 164]
++        check(bright, f"Frame {i} has no bright strip")
++        errors.extend([abs(bright[0]-12*i), abs(bright[-1]-(12*i+127)), abs(len(bright)-128)])
++    check(max(errors) <= 4, f"Wrong strip position or length, largest error {max(errors)}")
++    return keys, max(errors)
++
++
++def numbers(text, tag):
++    line = re.search(r"(?m)^" + tag + r" ([\d -]+)$", text)
++    check(line, f"Missing {tag}")
++    return list(map(int, line[1].split()))
++
++
++def verify(folder, case, summary, details):
++    index, mode = map(int, case.splitlines()[0].split())
++    params = numbers(case, "mode")
++    check(params[0] == mode and numbers(case, "exit") == [0], f"Test {index} did not finish")
++    status, creation = numbers(case, "create")
++    if mode == 0:
++        check(status == -12903, f"Stock result changed to {status}")
++        print(f"Test {index} reproduced the unmodified low-latency failure")
++        return
++    check(status == 0, f"Session creation failed with {status}")
++    requested, sent, early, count, err, flush, callback, timely = numbers(case, "frames")
++    check(requested == sent == 90 and not (err or flush or callback), "Submission or callback error")
++    check(early == count, "Late frames at flush")
++    drops = set(map(int, re.findall(r"(?m)^dropped (\d+)$", case)))
++    check(len(drops) == numbers(case, "controllerDrops")[0], "Drop count disagrees")
++    kept = [k for k in range(90) if k not in drops]
++    check(len(kept) == count > 0 and len(drops)+count == 90, "Unaccounted frames")
++    check(numbers(case, "annexB") == [count, 0], "Stream export incomplete")
++    if mode == 6:
++        check("spare 1 -12903" in case and case.count("spare 0 0") == 2 and
++              case.count("selected spare 0 reims 0 1") == 2, "Session reuse failed")
++    if mode == 7:
++        check(numbers(case, "delaySet") == [0], "Unexpected delay setting")
++    if index == 15 and mode == 7:
++        check("change 30 500000 0" in case and "change 60 3500000 0" in case, "Rate change failed")
++    n, p50, p95, peak, first = numbers(case, "latency_us")
++    elapsed = [(int(k), int(delta)) for k, delta in re.findall(r"(?m)^elapsed (\d+) (\d+)$", case)]
++    check([k for k, _ in elapsed] == kept, "Frame timings missing or repeated")
++    times = sorted(t for _, t in elapsed)
++    check([p50, p95, peak, first] == [times[(count-1)//2], times[math.ceil(count*0.95)-1],
++                                    times[-1], elapsed[0][1]], "Timing statistics disagree")
++    check(sum(t <= 33333 for t in times) == timely, "Frame interval count mismatch")
++    check(n == count and 0 <= timely <= count, "Missing callback times")
++    name = f"v{index}.264"
++    data = (folder/name).read_bytes()
++    check(0 < len(data) <= 6 * 1024 * 1024, "Unexpected synthetic stream size")
++    digest = hashlib.sha256(data).hexdigest()
++    check(f"stream {index} {digest}" in case.splitlines(), "Guest hash mismatch")
++    keys, drift = decode(data, kept)
++    qp = slice_qp(data)
++    check(len(qp) == count, "Incorrect number of QP readings")
++    bridge = mode >= 3
++    if bridge:
++        check("selected client 0 reims 0 1" in case and "open 1 1280 800" in case,
++              "The test encoder was not selected")
++    else:
++        check("selected client 0 gva 0 1" in case, "Ordinary H.264 was displaced")
++    rows = re.findall(r"(?m)^qp (\d+) (\d+) (\d+) (\d+) (\d+) 0$", case)
++    check(len(rows) == (count if bridge else 0), "Wrong number of provider calls")
++    for output_index, row in enumerate(rows):
++        j, q, forced, key, size = map(int, row)
++        check(j == output_index and q == qp[j], f"Controller/bitstream QP mismatch at {j}")
++        check(key == (kept[j] in keys) and key >= forced, "Keyframe mismatch")
++        details.writerow([index, kept[j], j, forced, key, q, qp[j], size])
++    for n, present, value in map(lambda a: map(int, a), re.findall(r"(?m)^notSync (\d+) (\d) (\d)$", case)):
++        check((present, value) == ((0, 0) if n in keys else (1, 1)), "Incorrect sync metadata")
++    summary.writerow([index, mode, *params[1:], "reims" if bridge else "gva", creation, sent, count,
++                      len(drops), timely, p50, p95, peak, first, len(rows), " ".join(map(str, keys)),
++                      drift, len(data), digest])
++    print(f"Test {index}: {count} decoded, {len(drops)} dropped by VT, {len(rows)} matching QPs, "
++          f"keys {keys}, maximum stripe error {drift}px")
++
++
++def main(folder):
++    report = (folder/"guest-results.txt").read_text()
++    cases = re.split(r"(?m)^trial ", report)[1:]
++    check([tuple(map(int, t.splitlines()[0].split())) for t in cases] ==
++          list(enumerate([0, 2, 3, 4, 5, 6, 7, 7, 7, 3, 3, 3, 7, 7, 7, 0], 1)), "Wrong test order")
++    with (folder/"verified.csv").open("w", newline="") as f, (folder/"quality.csv").open("w", newline="") as g:
++        summary, details = csv.writer(f, lineterminator="\n"), csv.writer(g, lineterminator="\n")
++        summary.writerow("trial mode input scene bps encoder create_us submitted decoded dropped under_33333us "
++                         "p50_us p95_us max_us first_us qp_matches keyframes max_error_px bytes sha256".split())
++        details.writerow("trial input_index output_index forced key requested_qp slice_initial_qp raw_bytes".split())
++        for case in cases:
++            verify(folder, case, summary, details)
++
++
++if __name__ == "__main__":
++    if len(sys.argv) != 2:
++        raise SystemExit("Usage: python3 verify.py DIRECTORY")
++    main(Path(sys.argv[1]))

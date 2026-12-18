@@ -1,0 +1,11 @@
+out/
+.DS_Store
+__pycache__/
+*.qcow2
+*.raw
+*.img
+*.264
+*.log
+*.fd
+*.kext/
+*.bundle/

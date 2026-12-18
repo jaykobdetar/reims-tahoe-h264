@@ -1,0 +1,24 @@
+diff --git a/guest/bundle/tools/conference/Activation.hpp b/guest/bundle/tools/conference/Activation.hpp
+index b1b4c48..31017e0 100644
+--- a/guest/bundle/tools/conference/Activation.hpp
++++ b/guest/bundle/tools/conference/Activation.hpp
+@@ -1,6 +1,6 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
+-// Linked only in the opt-in conference-lab bundle. No global preference,
+-// automatic activation, process name matching, or inter-process registration.
++// Experimental Intel guest build. Register the fallback in each Reims client.
++// An individual process may decline it with RGFX_CONFERENCE_TRIAL=0.
+ #pragma once
+ 
+ #include "Conference.h"
+@@ -11,8 +11,8 @@
+ 
+ static inline void rgfxQueueConferenceTrial()
+ {
+-    const char *enabled = std::getenv("RGFX_CONFERENCE_TRIAL");
+-    if (!enabled || std::strcmp(enabled, "1") != 0)
++    const char *setting = std::getenv("RGFX_CONFERENCE_TRIAL");
++    if (setting && std::strcmp(setting, "0") == 0)
+         return;
+ 
+     // The provider checks caps by asking for the process's default Metal
